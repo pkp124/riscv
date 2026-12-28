@@ -124,15 +124,17 @@ system.membus = SystemXBar()
 system.system_port = system.membus.cpu_side_ports
 
 # Connect platform PCI host to IO bus (required for HiFive off-chip devices)
-system.iobus.cpu_side_ports = system.platform.pci_host.up_request_port()
-system.iobus.mem_side_ports = system.platform.pci_host.up_response_port()
-system.platform.pci_bus.cpu_side_ports = (
-    system.platform.pci_host.down_request_port()
-)
-system.platform.pci_bus.default = system.platform.pci_host.down_response_port()
-system.platform.pci_bus.config_error_port = (
-    system.platform.pci_host.config_error.pio
-)
+pci_host = system.platform.pci_host
+if hasattr(pci_host, "connect_upper_bus"):
+    # gem5 26.0 and later: the PCI host owns its internal bus
+    pci_host.internal_connect()
+    pci_host.connect_upper_bus(system.iobus, True)
+else:
+    system.iobus.cpu_side_ports = pci_host.up_request_port()
+    system.iobus.mem_side_ports = pci_host.up_response_port()
+    system.platform.pci_bus.cpu_side_ports = pci_host.down_request_port()
+    system.platform.pci_bus.default = pci_host.down_response_port()
+    system.platform.pci_bus.config_error_port = pci_host.config_error.pio
 
 # Bridge: IO bus <-> memory bus
 system.bridge = Bridge(delay="50ns")
