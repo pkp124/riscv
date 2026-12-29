@@ -70,7 +70,7 @@ def parse_args():
 
 def make_cache(size, assoc, tag_latency, data_latency, response_latency, mshrs, tgts):
     return Cache(
-        size=size,
+        size=f"{size}B",
         assoc=assoc,
         tag_latency=tag_latency,
         data_latency=data_latency,
@@ -160,9 +160,17 @@ def apply_isa(cpu, isa_str, vlen):
     """Set the ISA of one CPU. Errors stop the run: a core that quietly kept
     gem5's default VLEN would give wrong results."""
     isa_obj = cpu.isa[0]
-    if hasattr(isa_obj, "riscv_type"):
+    if hasattr(isa_obj, "riscv_profile"):
+        # gem5 26.0 and later: the vector unit comes with the profile. RVA23,
+        # the default, has it. RVA22 is the newest one without it.
+        if not vlen:
+            isa_obj.riscv_profile = "RVA22S64"
+            isa_obj.extra_extensions = [
+                e for e in isa_obj.extra_extensions if not str(e).startswith("Zv")
+            ]
+    else:
         isa_obj.riscv_type = "RV64" if "rv64" in isa_str else "RV32"
-    isa_obj.enable_rvv = vlen > 0
+        isa_obj.enable_rvv = vlen > 0
     if vlen:
         isa_obj.vlen = vlen
 
@@ -205,6 +213,10 @@ def build_system(cfg, binary, cpu_override, fast):
 
     system.iobus = IOXBar()
     system.membus = SystemXBar()
+    # A core may speculatively fetch from an address that nothing answers.
+    # This device returns an error for those, where gem5 would otherwise stop.
+    system.membus.badaddr_responder = BadAddr()
+    system.membus.default = system.membus.badaddr_responder.pio
     system.system_port = system.membus.cpu_side_ports
 
     pci_host = system.platform.pci_host
