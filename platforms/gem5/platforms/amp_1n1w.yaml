@@ -1,0 +1,18 @@
+# One VLEN 256 core and one VLEN 1024 core that share an L3 cache.
+# Latencies are in cycles. See "System description" in ../README.md.
+schema: 2
+name: amp_1n1w
+
+cores:
+  narrow: { id: 0, count: 1, isa: rv64gcv, vlen: 256 }
+  wide:   { id: 1, count: 1, isa: rv64gcv, vlen: 1024 }
+
+memory:
+  l1:      { kind: cache, per: core,   size: 32kB, latency: 2, next: l2 }
+  l2:      { kind: cache, per: class,  size: { narrow: 256kB, wide: 512kB }, latency: 10, next: l3 }
+  l3:      { kind: cache, per: system, size: 2MB, latency: 30, next: dram }
+  mailbox: { id: 1, kind: scratchpad, per: system, base: 0x30000000, size: 512kB, latency: 5 }
+  dram:    { id: 0, kind: dram, type: LPDDR5_6400, channels: 2, base: 0x80000000, size: 1GB }
+
+simulation:
+  gem5: { cpu: MinorCPU, clock: 1GHz }

@@ -6,9 +6,9 @@ Builds a heterogeneous multi-cluster system from a YAML platform
 description (see platforms/gem5/platforms/*.yaml):
 
   - Per-cluster CPU model and hart count (scalar vs RVV ISA string)
-  - Per-core L1I/L1D and per-cluster L2
+  - Cache levels from the description: per core, per cluster or system wide
   - System interconnect (SystemXBar + IOXBar)
-  - Private scratchpads, shared SRAM, DDR4 DRAM
+  - Private scratchpads, shared SRAM, DRAM
   - HiFive UART / CLINT / PLIC
 
 Usage:
@@ -29,6 +29,8 @@ if THIS_DIR not in sys.path:
     sys.path.insert(0, THIS_DIR)
 
 from amp_platform import dump_summary, load_platform  # noqa: E402
+from platform_values import DRAM_TYPES  # noqa: E402
+from system_schema import cache_path  # noqa: E402
 
 
 def parse_args():
@@ -78,29 +80,91 @@ def make_cache(size, assoc, tag_latency, data_latency, response_latency, mshrs, 
     )
 
 
+def build_caches(system, cfg):
+    """Connect every core to memory through the cache levels it uses.
+
+    The first level is split into instruction and data caches. Every other
+    level has one cache per cluster or system, behind a crossbar that the
+    level above plugs into. Shared caches are created when first needed.
+    """
+    entries = {}  # (level name, owner) -> crossbar in front of that cache
+
+    def entry_port(path, depth, cluster, cpu):
+        if depth == len(path):
+            return system.membus.cpu_side_ports
+        level = path[depth]
+        owner = {
+            "core": f"_{cpu.cpu_id}",
+            "class": f"_{cfg['clusters'].index(cluster)}",
+            "system": "",
+        }[level["scope"]]
+        key = level["name"] + owner
+        if key not in entries:
+            latency = level["latency"]
+            cache = make_cache(
+                level["size"][cluster["name"]],
+                8 if depth == 1 else 16,
+                latency,
+                latency,
+                min(latency, 10),
+                20 if depth == 1 else 32,
+                12,
+            )
+            entries[key] = L2XBar()
+            cache.cpu_side = entries[key].mem_side_ports
+            cache.mem_side = entry_port(path, depth + 1, cluster, cpu)
+            setattr(system, f"{level['name']}bus{owner}", entries[key])
+            setattr(system, f"{level['name']}cache{owner}", cache)
+        return entries[key].cpu_side_ports
+
+    for cluster in cfg["clusters"]:
+        path = cache_path(cfg["levels"], cluster["name"])
+        start = cluster["hartid_base"]
+        for cpu in system.cpu[start : start + cluster["harts"]]:
+            if not path:
+                cpu.icache_port = system.membus.cpu_side_ports
+                cpu.dcache_port = system.membus.cpu_side_ports
+                continue
+            first = path[0]
+            size = first["size"][cluster["name"]]
+            icache_size = first.get("icache_size", first["size"])[cluster["name"]]
+            latency = first["latency"]
+            next_port = entry_port(path, 1, cluster, cpu)
+            cpu.icache = make_cache(icache_size, 2, 1, 1, 1, 4, 8)
+            cpu.icache.cpu_side = cpu.icache_port
+            cpu.icache.mem_side = next_port
+            cpu.dcache = make_cache(size, 4, latency, latency, latency, 16, 8)
+            cpu.dcache.cpu_side = cpu.dcache_port
+            cpu.dcache.mem_side = next_port
+
+
+def build_dram(system, index, region):
+    """One controller per channel, with addresses interleaved every 256 bytes."""
+    channels = region["channels"]
+    bits = channels.bit_length() - 1
+    for channel in range(channels):
+        ctrl = MemCtrl()
+        ctrl.dram = getattr(m5.objects, DRAM_TYPES[region["type"]])()
+        ctrl.dram.range = AddrRange(
+            start=region["base"],
+            size=region["size"],
+            intlvHighBit=8 + bits - 1 if bits else 0,
+            intlvBits=bits,
+            intlvMatch=channel,
+        )
+        ctrl.port = system.membus.mem_side_ports
+        setattr(system, f"mem_ctrl_{index}_{channel}", ctrl)
+
+
 def apply_isa(cpu, isa_str, vlen):
-    """Best-effort per-CPU ISA configuration across gem5 versions."""
-    try:
-        isa_list = list(cpu.isa)
-    except Exception:
-        return
-    if not isa_list:
-        return
-    isa_obj = isa_list[0]
-    for attr, value in (
-        ("riscv_type", "RV64" if "rv64" in isa_str else "RV32"),
-        ("enable_rvv", "v" in isa_str.replace("rv64", "").replace("rv32", "")),
-    ):
-        if hasattr(isa_obj, attr):
-            try:
-                setattr(isa_obj, attr, value)
-            except Exception:
-                pass
-    if vlen and hasattr(isa_obj, "vlen"):
-        try:
-            isa_obj.vlen = vlen
-        except Exception:
-            pass
+    """Set the ISA of one CPU. Errors stop the run: a core that quietly kept
+    gem5's default VLEN would give wrong results."""
+    isa_obj = cpu.isa[0]
+    if hasattr(isa_obj, "riscv_type"):
+        isa_obj.riscv_type = "RV64" if "rv64" in isa_str else "RV32"
+    isa_obj.enable_rvv = vlen > 0
+    if vlen:
+        isa_obj.vlen = vlen
 
 
 def build_system(cfg, binary, cpu_override, fast):
@@ -110,6 +174,11 @@ def build_system(cfg, binary, cpu_override, fast):
     system.clk_domain.voltage_domain = VoltageDomain()
 
     clusters = cfg["clusters"]
+    if any(r.get("scope", "system") != "system" for r in cfg["shared_memory"]):
+        print("[gem5] Warning: private scratchpads sit on the system bus here, so they are")
+        print("[gem5]          slower than described and every core can reach them")
+    if cfg.get("dmas"):
+        print("[gem5] Warning: DMA engines are described but not simulated yet")
     if fast:
         for cluster in clusters:
             cluster["cpu_type"] = "AtomicSimpleCPU"
@@ -187,22 +256,7 @@ def build_system(cfg, binary, cpu_override, fast):
         cpu.mmu.pma_checker = PMAChecker(uncacheable=uncacheable)
 
     if needs_timing:
-        for index, cluster in enumerate(clusters):
-            l2bus = L2XBar()
-            setattr(system, f"l2bus_{index}", l2bus)
-            start = cluster["hartid_base"]
-            end = start + cluster["harts"]
-            for cpu in system.cpu[start:end]:
-                cpu.icache = make_cache(cluster["l1i_size"], 2, 1, 1, 1, 4, 8)
-                cpu.icache.cpu_side = cpu.icache_port
-                cpu.icache.mem_side = l2bus.cpu_side_ports
-                cpu.dcache = make_cache(cluster["l1d_size"], 4, 2, 2, 2, 16, 8)
-                cpu.dcache.cpu_side = cpu.dcache_port
-                cpu.dcache.mem_side = l2bus.cpu_side_ports
-            l2 = make_cache(cluster["l2_size"], 8, 10, 10, 10, 20, 12)
-            l2.cpu_side = l2bus.mem_side_ports
-            l2.mem_side = system.membus.cpu_side_ports
-            setattr(system, f"l2cache_{index}", l2)
+        build_caches(system, cfg)
     else:
         for cpu in system.cpu:
             cpu.icache_port = system.membus.cpu_side_ports
@@ -222,11 +276,7 @@ def build_system(cfg, binary, cpu_override, fast):
     for index, region in enumerate(cfg["shared_memory"]):
         addr = AddrRange(start=region["base"], size=region["size"])
         if region["kind"] in ("ddr4", "dram"):
-            ctrl = MemCtrl()
-            ctrl.dram = DDR4_2400_16x4()
-            ctrl.dram.range = addr
-            ctrl.port = system.membus.mem_side_ports
-            setattr(system, f"mem_ctrl_{index}", ctrl)
+            build_dram(system, index, region)
         else:
             mem = SimpleMemory(
                 latency=f"{region['latency_ns']}ns",
