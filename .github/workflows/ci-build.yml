@@ -505,9 +505,13 @@ jobs:
     name: "Build: Devcontainer"
     runs-on: ubuntu-24.04
     needs: [lint, changes]
+    # Also run on pull requests and main: the image cache expires when unused, and
+    # the gem5 jobs' 30 min limit is too short to compile gem5 from scratch.
     if: |
       needs.changes.outputs.devcontainer == 'true' ||
-      github.event_name == 'workflow_dispatch'
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'pull_request' ||
+      github.ref == 'refs/heads/main'
 
     steps:
       - name: Checkout
