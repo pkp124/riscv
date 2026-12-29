@@ -7,12 +7,16 @@ Reads a YAML (or JSON) AMP topology and validates:
   - unique, non-overlapping memory and scratchpad ranges
   - required DRAM region at 0x80000000
 
+Files with "schema: 2" describe core classes and named memory levels instead.
+system_schema.py checks those. Both formats give the same configuration.
+
 This module does not import gem5 (m5), so it can be unit-tested and used
 from CMake at configure time.
 
 Usage:
   python3 amp_platform.py --validate platforms/gem5/platforms/amp_2cluster.yaml
   python3 amp_platform.py --dump platforms/gem5/platforms/amp_2cluster.yaml
+  python3 amp_platform.py --generate build/generated platforms/gem5/platforms/amp_1n1w.yaml
   python3 amp_platform.py --cmake platforms/gem5/platforms/amp_2cluster.yaml
 """
 
@@ -24,61 +28,21 @@ import sys
 from pathlib import Path
 from typing import Any
 
-
-CPU_TYPES = (
-    "AtomicSimpleCPU",
-    "TimingSimpleCPU",
-    "MinorCPU",
-    "DerivO3CPU",
+from moev_header import write_platform_files
+from platform_values import (
+    CPU_TYPES,
+    DRAM_BASE,
+    MAX_CLUSTERS,
+    MAX_HARTS_PER_CLUSTER,
+    MAX_TOTAL_HARTS,
+    AmpError,
+    check_overlaps,
+    isa_has_vector,
+    parse_int,
+    parse_size_bytes,
+    require,
 )
-
-DRAM_BASE = 0x80000000
-MAX_CLUSTERS = 8
-MAX_HARTS_PER_CLUSTER = 8
-MAX_TOTAL_HARTS = 16
-
-
-def parse_int(value: Any) -> int:
-    """Parse int from YAML/JSON (int, decimal string, or 0x hex string)."""
-    if isinstance(value, bool):
-        raise ValueError(f"boolean is not an integer: {value}")
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float) and value.is_integer():
-        return int(value)
-    if isinstance(value, str):
-        text = value.strip().replace("_", "")
-        return int(text, 0)
-    raise ValueError(f"cannot parse integer from {value!r}")
-
-
-def parse_size_bytes(value: Any) -> int:
-    """Parse a size like 128, 0x10000, 32kB, 128MB."""
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float) and value.is_integer():
-        return int(value)
-    if not isinstance(value, str):
-        raise ValueError(f"cannot parse size from {value!r}")
-    text = value.strip().replace("_", "")
-    units = (
-        ("kib", 1024),
-        ("kb", 1024),
-        ("mib", 1024 * 1024),
-        ("mb", 1024 * 1024),
-        ("gib", 1024 * 1024 * 1024),
-        ("gb", 1024 * 1024 * 1024),
-        ("b", 1),
-    )
-    lower = text.lower()
-    for suffix, mul in units:
-        if lower.endswith(suffix):
-            return parse_int(text[: -len(suffix)]) * mul
-    return parse_int(text)
-
-
-def isa_has_vector(isa: str) -> bool:
-    return "v" in isa.lower().replace("rv64", "", 1).replace("rv32", "", 1)
+from system_schema import cache_path, normalize_v2
 
 
 def _parse_simple_yaml(text: str) -> Any:
@@ -91,7 +55,24 @@ def _parse_simple_yaml(text: str) -> Any:
         indent = len(raw) - len(raw.lstrip(" "))
         lines.append((indent, stripped.strip()))
 
+    def split_flow(body: str) -> list[str]:
+        """Split at the commas that are not inside nested brackets."""
+        parts, depth, start = [], 0, 0
+        for pos, char in enumerate(body):
+            depth += (char in "{[") - (char in "}]")
+            if char == "," and depth == 0:
+                parts.append(body[start:pos])
+                start = pos + 1
+        return [part.strip() for part in [*parts, body[start:]] if part.strip()]
+
     def parse_scalar(token: str) -> Any:
+        if token[:1] + token[-1:] == "[]":
+            return [parse_scalar(part) for part in split_flow(token[1:-1])]
+        if token[:1] + token[-1:] == "{}":
+            pairs = [part.split(":", 1) for part in split_flow(token[1:-1])]
+            if any(len(pair) != 2 for pair in pairs):
+                raise ValueError(f"invalid YAML mapping: {token}")
+            return {key.strip(): parse_scalar(val.strip()) for key, val in pairs}
         if token in ("null", "~", ""):
             return None
         if token in ("true", "True", "yes"):
@@ -186,20 +167,31 @@ def load_raw(path: str | Path) -> dict[str, Any]:
     return data
 
 
-class AmpError(ValueError):
-    pass
+def v1_cache_levels(clusters: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The fixed L1 and L2 of schema 1, described as schema 2 levels."""
 
+    def cache(name: str, scope: str, key: str, latency: int, following: int) -> dict[str, Any]:
+        return {
+            "name": name,
+            "kind": "cache",
+            "scope": scope,
+            "latency": latency,
+            "next": following,
+            "base": 0,
+            "size": {c["name"]: parse_size_bytes(c[key]) for c in clusters},
+        }
 
-def _require(mapping: dict[str, Any], key: str, ctx: str) -> Any:
-    if key not in mapping or mapping[key] is None:
-        raise AmpError(f"{ctx}: missing required field '{key}'")
-    return mapping[key]
+    l1 = cache("l1", "core", "l1d_size", 2, 1)
+    l1["icache_size"] = {c["name"]: parse_size_bytes(c["l1i_size"]) for c in clusters}
+    l2 = cache("l2", "class", "l2_size", 10, 2)
+    dram = {"name": "dram", "kind": "dram", "scope": "system", "size": {}}
+    return [l1, l2, dram]
 
 
 def normalize(raw: dict[str, Any]) -> dict[str, Any]:
-    name = str(_require(raw, "name", "platform"))
+    name = str(require(raw, "name", "platform"))
     simulation = raw.get("simulation") or {}
-    clusters_in = _require(raw, "clusters", "platform")
+    clusters_in = require(raw, "clusters", "platform")
     if not isinstance(clusters_in, list) or not clusters_in:
         raise AmpError("platform.clusters must be a non-empty list")
     if len(clusters_in) > MAX_CLUSTERS:
@@ -213,7 +205,7 @@ def normalize(raw: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(cluster, dict):
             raise AmpError(f"clusters[{index}] must be a mapping")
         ctx = f"clusters[{index}]"
-        n_harts = parse_int(_require(cluster, "harts", ctx))
+        n_harts = parse_int(require(cluster, "harts", ctx))
         if n_harts < 1 or n_harts > MAX_HARTS_PER_CLUSTER:
             raise AmpError(f"{ctx}.harts must be 1..{MAX_HARTS_PER_CLUSTER}")
         cpu_type = str(cluster.get("cpu_type", "TimingSimpleCPU"))
@@ -224,8 +216,8 @@ def normalize(raw: dict[str, Any]) -> dict[str, Any]:
         scratch = None
         if scratch_in:
             sctx = f"{ctx}.scratchpad"
-            sbase = parse_int(_require(scratch_in, "base", sctx))
-            ssize = parse_size_bytes(_require(scratch_in, "size", sctx))
+            sbase = parse_int(require(scratch_in, "base", sctx))
+            ssize = parse_size_bytes(require(scratch_in, "size", sctx))
             scratch = {
                 "name": str(scratch_in.get("name", f"scratch{index}")),
                 "base": sbase,
@@ -252,6 +244,8 @@ def normalize(raw: dict[str, Any]) -> dict[str, Any]:
         )
         hart_base += n_harts
 
+    if len({c["name"] for c in clusters}) != len(clusters):
+        raise AmpError("cluster names must be unique")
     if hart_base > MAX_TOTAL_HARTS:
         raise AmpError(f"total harts {hart_base} exceeds {MAX_TOTAL_HARTS}")
 
@@ -264,8 +258,8 @@ def normalize(raw: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(region, dict):
             raise AmpError(f"shared_memory[{index}] must be a mapping")
         ctx = f"shared_memory[{index}]"
-        base = parse_int(_require(region, "base", ctx))
-        size = parse_size_bytes(_require(region, "size", ctx))
+        base = parse_int(require(region, "base", ctx))
+        size = parse_size_bytes(require(region, "size", ctx))
         kind = str(region.get("kind", "sram")).lower()
         entry = {
             "name": str(region.get("name", f"mem{index}")),
@@ -273,6 +267,8 @@ def normalize(raw: dict[str, Any]) -> dict[str, Any]:
             "size": size,
             "latency_ns": parse_int(region.get("latency_ns", 50 if kind == "ddr4" else 5)),
             "kind": kind,
+            "type": "DDR4_2400",
+            "channels": 1,
         }
         shared.append(entry)
         ranges.append((ctx, base, size))
@@ -282,12 +278,7 @@ def normalize(raw: dict[str, Any]) -> dict[str, Any]:
     if dram is None:
         raise AmpError("shared_memory must include a DRAM region at 0x80000000")
 
-    for i, (aname, abase, asize) in enumerate(ranges):
-        aend = abase + asize
-        for bname, bbase, bsize in ranges[i + 1 :]:
-            bend = bbase + bsize
-            if abase < bend and bbase < aend:
-                raise AmpError(f"address overlap: {aname} and {bname}")
+    check_overlaps(ranges)
 
     peripherals = []
     for index, peri in enumerate(raw.get("peripherals") or []):
@@ -295,7 +286,7 @@ def normalize(raw: dict[str, Any]) -> dict[str, Any]:
             raise AmpError(f"peripherals[{index}] must be a mapping")
         peripherals.append(
             {
-                "type": str(_require(peri, "type", f"peripherals[{index}]")),
+                "type": str(require(peri, "type", f"peripherals[{index}]")),
                 "name": str(peri.get("name", f"peri{index}")),
                 "base": parse_int(peri.get("base", 0)),
             }
@@ -314,7 +305,9 @@ def normalize(raw: dict[str, Any]) -> dict[str, Any]:
             "mem_mode": mem_mode,
             "max_ticks": parse_int(simulation.get("max_ticks", 10000000000)),
         },
+        "schema": 1,
         "clusters": clusters,
+        "levels": v1_cache_levels(clusters),
         "shared_memory": shared,
         "dram": dram,
         "peripherals": peripherals,
@@ -324,7 +317,13 @@ def normalize(raw: dict[str, Any]) -> dict[str, Any]:
 
 
 def load_platform(path: str | Path) -> dict[str, Any]:
-    return normalize(load_raw(path))
+    raw = load_raw(path)
+    schema = raw.get("schema", 1)
+    if schema == 2:
+        return normalize_v2(raw)
+    if schema != 1:
+        raise AmpError(f"schema must be 1 or 2, not {schema}")
+    return normalize(raw)
 
 
 def cmake_defines(cfg: dict[str, Any]) -> dict[str, str]:
@@ -337,7 +336,7 @@ def cmake_defines(cfg: dict[str, Any]) -> dict[str, str]:
         "AMP_DRAM_SIZE": hex(cfg["dram"]["size"]),
     }
     for region in cfg["shared_memory"]:
-        if region["kind"] == "sram":
+        if region["kind"] == "sram" and region.get("scope", "system") == "system":
             defs["AMP_SHARED_SRAM_BASE"] = hex(region["base"])
             defs["AMP_SHARED_SRAM_SIZE"] = hex(region["size"])
             break
@@ -345,6 +344,7 @@ def cmake_defines(cfg: dict[str, Any]) -> dict[str, str]:
         defs[f"AMP_CLUSTER{index}_HARTS"] = str(cluster["harts"])
         defs[f"AMP_CLUSTER{index}_HARTID_BASE"] = str(cluster["hartid_base"])
         defs[f"AMP_CLUSTER{index}_VECTOR"] = "1" if cluster["vector"] else "0"
+        defs[f"AMP_CLUSTER{index}_VLEN"] = str(cluster["vlen"])
         scratch = cluster["scratchpad"]
         if scratch:
             defs[f"AMP_CLUSTER{index}_SCRATCH_BASE"] = hex(scratch["base"])
@@ -356,6 +356,7 @@ def cmake_defines(cfg: dict[str, Any]) -> dict[str, str]:
         defs[f"AMP_CLUSTER{index}_HARTS"] = "0"
         defs[f"AMP_CLUSTER{index}_HARTID_BASE"] = "0"
         defs[f"AMP_CLUSTER{index}_VECTOR"] = "0"
+        defs[f"AMP_CLUSTER{index}_VLEN"] = "0"
         defs[f"AMP_CLUSTER{index}_SCRATCH_BASE"] = "0x0"
         defs[f"AMP_CLUSTER{index}_SCRATCH_SIZE"] = "0"
     return defs
@@ -375,9 +376,18 @@ def dump_summary(cfg: dict[str, Any]) -> str:
         lines.append(
             f"[AMP] {cluster['name']}: {cluster['cpu_type']} isa={isa}{extra} "
             f"harts={cluster['harts']} hartid_base={cluster['hartid_base']} "
-            f"role={cluster['role']} L1I={cluster['l1i_size']} "
-            f"L1D={cluster['l1d_size']} L2={cluster['l2_size']}"
+            f"role={cluster['role'] or '-'}"
         )
+        caches = cache_path(cfg["levels"], cluster["name"])
+        if caches:
+            lines.append(
+                "[AMP]   caches: "
+                + ", ".join(
+                    f"{lv['name']} {lv['size'][cluster['name']] // 1024}kB per {lv['scope']} "
+                    f"({lv['latency']} cycles)"
+                    for lv in caches
+                )
+            )
         scratch = cluster["scratchpad"]
         if scratch:
             lines.append(
@@ -388,8 +398,17 @@ def dump_summary(cfg: dict[str, Any]) -> str:
     for region in cfg["shared_memory"]:
         lines.append(
             f"[AMP] memory {region['name']}: {hex(region['base'])} "
-            f"size={hex(region['size'])} kind={region['kind']} "
-            f"latency={region['latency_ns']}ns"
+            f"size={hex(region['size'])} "
+            + (
+                f"kind=dram type={region['type']} channels={region['channels']}"
+                if region["kind"] in ("ddr4", "dram")
+                else f"kind={region['kind']} latency={region['latency_ns']}ns"
+            )
+        )
+    for dma in cfg.get("dmas", []):
+        lines.append(
+            f"[AMP] dma {dma['name']}: registers at {hex(dma['base'])} "
+            f"harts={dma['harts']} memories={dma['memories']}"
         )
     for peri in cfg["peripherals"]:
         lines.append(f"[AMP] peripheral {peri['name']}: {peri['type']} @{hex(peri['base'])}")
@@ -404,10 +423,18 @@ def main(argv: list[str] | None = None) -> int:
     group.add_argument("--dump", action="store_true", help="print topology summary")
     group.add_argument("--cmake", action="store_true", help="print KEY=VALUE for CMake")
     group.add_argument("--json", action="store_true", help="print normalized JSON")
+    group.add_argument(
+        "--generate",
+        metavar="DIR",
+        help="write moev_platform.h, moev_platform.c and moev_memory.ld to DIR (schema 2)",
+    )
     args = parser.parse_args(argv)
 
     try:
         cfg = load_platform(args.path)
+        if args.generate:
+            write_platform_files(cfg, args.generate)
+            return 0
     except (OSError, AmpError, ValueError, json.JSONDecodeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1

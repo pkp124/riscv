@@ -1163,7 +1163,17 @@ if(PYTHON3_EXE AND EXISTS ${CMAKE_SOURCE_DIR}/platforms/gem5/tests/test_amp_plat
         LABELS "phase8;amp;yaml;smoke"
     )
 
-    foreach(_amp_yaml IN ITEMS amp_2cluster.yaml amp_scalar_rvv.yaml amp_4cluster.yaml)
+    add_test(
+        NAME phase8_system_schema_unit
+        COMMAND ${PYTHON3_EXE} ${CMAKE_SOURCE_DIR}/platforms/gem5/tests/test_system_schema.py
+    )
+    set_tests_properties(phase8_system_schema_unit PROPERTIES
+        TIMEOUT 30
+        LABELS "phase8;amp;yaml;smoke"
+    )
+
+    foreach(_amp_yaml IN ITEMS amp_2cluster.yaml amp_scalar_rvv.yaml amp_4cluster.yaml
+                               amp_1n.yaml amp_1n1w.yaml)
         add_test(
             NAME phase8_amp_yaml_${_amp_yaml}
             COMMAND ${PYTHON3_EXE}
